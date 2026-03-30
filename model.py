@@ -114,6 +114,20 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    optimizer_name: str = "custom_adamw"
+    optimizer_state_dtype: str = "float32"
+    optimizer_compute_dtype: str = "float32"
+    optimizer_fp8_format: str = "float8_e4m3fn"
+    optimizer_y_dtype: str = "float32"
+    optimizer_y_max: float = 400.0
+    optimizer_eps: float = 1e-8
+    optimizer_momentum: float = 0.9
+    use_fused_adamw: bool = False
+
+
+
+from optim import CustomAdamW, AdamW_NSR, CustomAdamWPseudoBF16V, AdamW_NSR_PseudoBF16Y, CustomAdamWPerTensorFP8, AdamW_NSR, Signum, AdamW_NSR_TableFP4, AdamW_NSR_TableFP4_One
+from optim_adam_mini import AdamMini, AdamMiniCoarse
 
 class GPT(nn.Module):
 
@@ -277,12 +291,160 @@ class GPT(nn.Module):
         num_nodecay_params = sum(p.numel() for p in nodecay_params)
         print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
         print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
-        # Create AdamW optimizer and use the fused version if it is available
-        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
-        use_fused = fused_available and device_type == 'cuda'
-        extra_args = dict(fused=True) if use_fused else dict()
-        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, **extra_args)
-        print(f"using fused AdamW: {use_fused}")
+        # Create optimizer. Default is a local AdamW implementation for easier modification / fair comparison.
+        if not hasattr(self.config, 'optimizer_name'):
+            self.config.optimizer_name = 'custom_adamw'
+        if not hasattr(self.config, 'optimizer_state_dtype'):
+            self.config.optimizer_state_dtype = 'float32'
+        if not hasattr(self.config, 'optimizer_compute_dtype'):
+            self.config.optimizer_compute_dtype = 'float32'
+        if not hasattr(self.config, 'optimizer_eps'):
+            self.config.optimizer_eps = 1e-8
+        if not hasattr(self.config, 'use_fused_adamw'):
+            self.config.use_fused_adamw = False
+
+        if self.config.optimizer_name == 'custom_adamw':
+            optimizer = CustomAdamW(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=0.0,
+                state_dtype=self.config.optimizer_state_dtype,
+                compute_dtype=self.config.optimizer_compute_dtype,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print(f"using custom AdamW: state_dtype={self.config.optimizer_state_dtype}, compute_dtype={self.config.optimizer_compute_dtype}")
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'torch_adamw':
+            fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+            use_fused = fused_available and device_type == 'cuda' and self.config.use_fused_adamw
+            extra_args = dict(fused=True) if use_fused else dict()
+            optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, eps=self.config.optimizer_eps, **extra_args)
+            print(f"using torch AdamW: use_fused={use_fused}")
+        elif self.config.optimizer_name == 'custom_adamw_pertensor_fp8':
+            fp8_format = getattr(self.config, 'optimizer_fp8_format', 'float8_e4m3fn')
+            optimizer = CustomAdamWPerTensorFP8(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=weight_decay,
+                fp8_format=fp8_format,
+            )
+            print(f'using CustomAdamWPerTensorFP8: exp_avg/exp_avg_sq=fake_{fp8_format}_per_tensor_scaled, compute=fp32')
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'adamw_nsr':
+            y_dtype = getattr(self.config, 'optimizer_y_dtype', 'float32')
+            y_max = getattr(self.config, 'optimizer_y_max', 400.0)
+            fp8_format = getattr(self.config, 'optimizer_fp8_format', None)
+            optimizer = AdamW_NSR(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=0.0,
+                y_dtype=y_dtype,
+                y_max=y_max,
+                fp8_format=fp8_format,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print(f"using AdamW_NSR: y_dtype={y_dtype}, y_max={y_max}, fp8_format={fp8_format}")
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'custom_adamw_pseudobf16v':
+            optimizer = CustomAdamWPseudoBF16V(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=0.0,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print('using CustomAdamWPseudoBF16V: exp_avg=fp32, exp_avg_sq=pseudo_bf16_store, compute=fp32')
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'adamw_nsr_pseudobf16y':
+            y_max = getattr(self.config, 'optimizer_y_max', 400.0)
+            optimizer = AdamW_NSR_PseudoBF16Y(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=0.0,
+                y_max=y_max,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print(f'using AdamW_NSR_PseudoBF16Y: exp_avg=fp32, y_t=pseudo_bf16_store, y_max={y_max}, compute=fp32')
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'signum':
+            signum_momentum = getattr(self.config, 'optimizer_momentum', betas[0])
+            optimizer = Signum(
+                optim_groups,
+                lr=learning_rate,
+                momentum=signum_momentum,
+                weight_decay=0.0,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print(f'using Signum: momentum={signum_momentum}, decoupled_weight_decay=True')
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'adam_mini':
+            optimizer = AdamMini(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=0.0,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print(f'using AdamMini: betas={betas}, decoupled_weight_decay=True')
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'adamw_nsr_tablefp4':
+            y_max = getattr(self.config, 'optimizer_y_max', 400.0)
+            optimizer = AdamW_NSR_TableFP4(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=0.0,
+                y_max=y_max,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print(f'using AdamW_NSR_TableFP4: y_t=4bit_lookup_table, y_max={y_max}, compute=fp32')
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'adamw_nsr_tablefp4_one':
+            y_max = getattr(self.config, 'optimizer_y_max', 400.0)
+            optimizer = AdamW_NSR_TableFP4_One(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=0.0,
+                y_max=y_max,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print(f'using AdamW_NSR_TableFP4_One: y_t=singleton_lookup_table[1.0], y_max={y_max}, compute=fp32')
+            print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'adam_mini_coarse':
+            optimizer = AdamMiniCoarse(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=0.0,
+            )
+            for group in optimizer.param_groups:
+                group['weight_decay'] = group.get('weight_decay', 0.0)
+            print(f'using AdamMiniCoarse: betas={betas}, decoupled_weight_decay=True')
+            print('using fused AdamW: False')
+        else:
+            raise ValueError(f"Unknown optimizer_name: {self.config.optimizer_name}")
 
         return optimizer
 

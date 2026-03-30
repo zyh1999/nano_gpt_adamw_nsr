@@ -55,6 +55,15 @@ n_embd = 768
 dropout = 0.0 # for pretraining 0 is good, for finetuning try 0.1+
 bias = False # do we use bias inside LayerNorm and Linear layers?
 # adamw optimizer
+optimizer_name = 'custom_adamw' # 'custom_adamw' or 'torch_adamw'
+optimizer_state_dtype = 'float32' # state storage dtype for custom_adamw
+optimizer_compute_dtype = 'float32' # per-step compute dtype for custom_adamw
+optimizer_fp8_format = 'float8_e4m3fn' # fp8 format for custom_adamw_pertensor_fp8
+optimizer_y_dtype = 'float32' # state dtype for adamw_nsr y_t
+optimizer_y_max = 400.0 # clamp for adamw_nsr bad y values
+optimizer_eps = 1e-8
+optimizer_momentum = 0.9 # momentum for signum optimizer
+use_fused_adamw = False # only used when optimizer_name == 'torch_adamw'
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
 weight_decay = 1e-1
@@ -63,8 +72,9 @@ beta2 = 0.95
 grad_clip = 1.0 # clip gradients at this value, or disable if == 0.0
 # learning rate decay settings
 decay_lr = True # whether to decay the learning rate
+lr_scheduler = 'cosine' # 'cosine' or 'wsd'
 warmup_iters = 2000 # how many steps to warm up for
-lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
+lr_decay_iters = 600000 # for cosine: total decay horizon; for wsd: decay phase length
 min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
@@ -145,7 +155,12 @@ if os.path.exists(meta_path):
 
 # model init
 model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
-                  bias=bias, vocab_size=None, dropout=dropout) # start with model_args from command line
+                  bias=bias, vocab_size=None, dropout=dropout,
+                  optimizer_name=optimizer_name, optimizer_state_dtype=optimizer_state_dtype,
+                  optimizer_compute_dtype=optimizer_compute_dtype, optimizer_fp8_format=optimizer_fp8_format,
+                  optimizer_y_dtype=optimizer_y_dtype, optimizer_y_max=optimizer_y_max,
+                  optimizer_eps=optimizer_eps, optimizer_momentum=optimizer_momentum,
+                  use_fused_adamw=use_fused_adamw) # start with model_args from command line
 if init_from == 'scratch':
     # init a new model from scratch
     print("Initializing a new model from scratch")
@@ -229,22 +244,37 @@ def estimate_loss():
 
 # learning rate decay scheduler (cosine with warmup)
 def get_lr(it):
-    # 1) linear warmup for warmup_iters steps
+    # common warmup
     if it < warmup_iters:
         return learning_rate * (it + 1) / (warmup_iters + 1)
-    # 2) if it > lr_decay_iters, return min learning rate
-    if it > lr_decay_iters:
-        return min_lr
-    # 3) in between, use cosine decay down to min learning rate
-    decay_ratio = (it - warmup_iters) / (lr_decay_iters - warmup_iters)
-    assert 0 <= decay_ratio <= 1
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # coeff ranges 0..1
-    return min_lr + coeff * (learning_rate - min_lr)
+
+    if lr_scheduler == 'cosine':
+        if it > lr_decay_iters:
+            return min_lr
+        decay_ratio = (it - warmup_iters) / (lr_decay_iters - warmup_iters)
+        assert 0 <= decay_ratio <= 1
+        coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+        return min_lr + coeff * (learning_rate - min_lr)
+
+    if lr_scheduler == 'wsd':
+        decay_start = max_iters - lr_decay_iters
+        if it < decay_start:
+            return learning_rate
+        if it > max_iters:
+            return min_lr
+        decay_ratio = (it - decay_start) / max(1, (max_iters - decay_start))
+        decay_ratio = min(max(decay_ratio, 0.0), 1.0)
+        coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+        return min_lr + coeff * (learning_rate - min_lr)
+
+    raise ValueError(f"Unknown lr_scheduler: {lr_scheduler}")
 
 # logging
 if wandb_log and master_process:
     import wandb
     wandb.init(project=wandb_project, name=wandb_run_name, config=config)
+    wandb.define_metric('tokens_seen')
+    wandb.define_metric('*', step_metric='tokens_seen')
 
 # training loop
 X, Y = get_batch('train') # fetch the very first batch
@@ -264,12 +294,14 @@ while True:
         losses = estimate_loss()
         print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
         if wandb_log:
+            tokens_seen = (iter_num + 1) * batch_size * block_size * gradient_accumulation_steps * (ddp_world_size if ddp else 1)
             wandb.log({
                 "iter": iter_num,
+                "tokens_seen": tokens_seen,
                 "train/loss": losses['train'],
                 "val/loss": losses['val'],
                 "lr": lr,
-                "mfu": running_mfu*100, # convert to percentage
+                "mfu": running_mfu*100,
             })
         if losses['val'] < best_val_loss or always_save_checkpoint:
             best_val_loss = losses['val']
@@ -325,6 +357,15 @@ while True:
             mfu = raw_model.estimate_mfu(batch_size * gradient_accumulation_steps, dt)
             running_mfu = mfu if running_mfu == -1.0 else 0.9*running_mfu + 0.1*mfu
         print(f"iter {iter_num}: loss {lossf:.4f}, time {dt*1000:.2f}ms, mfu {running_mfu*100:.2f}%")
+        if wandb_log:
+            tokens_seen = (iter_num + 1) * batch_size * block_size * gradient_accumulation_steps * (ddp_world_size if ddp else 1)
+            wandb.log({
+                "iter": iter_num,
+                "tokens_seen": tokens_seen,
+                "train/loss_step": lossf,
+                "lr": lr,
+                "mfu": running_mfu * 100,
+            })
     iter_num += 1
     local_iter_num += 1
 
