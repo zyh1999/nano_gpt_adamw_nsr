@@ -192,6 +192,91 @@ class CustomAdamWPerTensorFP8(torch.optim.Optimizer):
         return loss
 
 
+class CustomAdamWExpAvgSqPerTensorFP8(torch.optim.Optimizer):
+    """AdamW variant where exp_avg stays fp32, while exp_avg_sq is stored as
+    per-tensor scaled FP8 (default e5m2). All optimizer math is done in fp32.
+    """
+
+    def __init__(self, params, lr=1e-3, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0,
+                 fp8_format="float8_e5m2"):
+        if fp8_format not in {"float8_e4m3fn", "float8_e5m2"}:
+            raise ValueError(f"Unsupported fp8_format={fp8_format}")
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, fp8_format=fp8_format)
+        super().__init__(params, defaults)
+
+    @staticmethod
+    def _quantize_per_tensor_fp8(x: torch.Tensor, fp8_format: str):
+        qdtype = getattr(torch, fp8_format)
+        qmax = _fp8_qmax(fp8_format)
+        amax = x.abs().max().clamp_min(1e-12)
+        scale = amax / qmax
+        x_q = (x / scale).to(qdtype)
+        return x_q, scale.to(dtype=torch.float32)
+
+    @staticmethod
+    def _dequantize_per_tensor_fp8(x_q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        return x_q.float() * scale
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = group['lr']
+            beta1, beta2 = group['betas']
+            eps = group['eps']
+            weight_decay = group['weight_decay']
+            fp8_format = group['fp8_format']
+
+            for p in group['params']:
+                if p.grad is None:
+                    continue
+                grad = p.grad
+                if grad.is_sparse:
+                    raise RuntimeError('CustomAdamWExpAvgSqPerTensorFP8 does not support sparse gradients')
+
+                state = self.state[p]
+                if len(state) == 0:
+                    state['step'] = 0
+                    state['exp_avg'] = torch.zeros_like(p, dtype=torch.float32, memory_format=torch.preserve_format)
+                    state['exp_avg_sq_q'] = torch.zeros_like(p, dtype=getattr(torch, fp8_format), memory_format=torch.preserve_format)
+                    state['exp_avg_sq_scale'] = torch.tensor(1.0, dtype=torch.float32, device=p.device)
+
+                exp_avg = state['exp_avg']
+                exp_avg_sq_q = state['exp_avg_sq_q']
+                exp_avg_sq_scale = state['exp_avg_sq_scale']
+                state['step'] += 1
+                step = state['step']
+
+                grad_fp32 = grad.detach().to(torch.float32)
+                param_fp32 = p.data.detach().to(torch.float32)
+                exp_avg_fp32 = exp_avg
+                exp_avg_sq_fp32 = self._dequantize_per_tensor_fp8(exp_avg_sq_q, exp_avg_sq_scale)
+
+                exp_avg_fp32.mul_(beta1).add_(grad_fp32, alpha=1.0 - beta1)
+                exp_avg_sq_fp32.mul_(beta2).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
+
+                bias_correction1 = 1.0 - beta1 ** step
+                bias_correction2 = 1.0 - beta2 ** step
+                denom = exp_avg_sq_fp32.sqrt() / math.sqrt(bias_correction2)
+                denom.add_(eps)
+                step_size = lr / bias_correction1
+
+                if weight_decay != 0:
+                    param_fp32.add_(param_fp32, alpha=-lr * weight_decay)
+                param_fp32.addcdiv_(exp_avg_fp32, denom, value=-step_size)
+
+                exp_avg_sq_q_new, exp_avg_sq_scale_new = self._quantize_per_tensor_fp8(exp_avg_sq_fp32, fp8_format)
+                exp_avg_sq_q.copy_(exp_avg_sq_q_new)
+                exp_avg_sq_scale.copy_(exp_avg_sq_scale_new)
+                p.data.copy_(param_fp32.to(dtype=p.data.dtype))
+
+        return loss
+
+
 class AdamW_NSR(torch.optim.Optimizer):
     """AdamW y_t / NSR-style variant with equal betas and post-hoc bad-value masking.
     When fp8_format is set, y_t uses fp8-aware clipping/quantization thresholds.

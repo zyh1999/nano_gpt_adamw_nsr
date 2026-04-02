@@ -335,6 +335,17 @@ class GPT(nn.Module):
             )
             print(f'using CustomAdamWPerTensorFP8: exp_avg/exp_avg_sq=fake_{fp8_format}_per_tensor_scaled, compute=fp32')
             print('using fused AdamW: False')
+        elif self.config.optimizer_name == 'custom_adamw_v_fp8e5m2':
+            optimizer = CustomAdamWExpAvgSqPerTensorFP8(
+                optim_groups,
+                lr=learning_rate,
+                betas=betas,
+                eps=self.config.optimizer_eps,
+                weight_decay=weight_decay,
+                fp8_format='float8_e5m2',
+            )
+            print("using CustomAdamWExpAvgSqPerTensorFP8: exp_avg=fp32, exp_avg_sq=per_tensor_scaled_float8_e5m2_store, compute=fp32")
+            print('using fused AdamW: False')
         elif self.config.optimizer_name == 'adamw_nsr':
             y_dtype = getattr(self.config, 'optimizer_y_dtype', 'float32')
             y_max = getattr(self.config, 'optimizer_y_max', 400.0)

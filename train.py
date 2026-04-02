@@ -121,20 +121,51 @@ device_type = 'cuda' if 'cuda' in device else 'cpu' # for later use in torch.aut
 ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
 ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
-# poor man's data loader
+# fast token-stream loader
 data_dir = os.path.join('data', dataset)
-def get_batch(split):
-    # We recreate np.memmap every batch to avoid a memory leak, as per
-    # https://stackoverflow.com/questions/45132940/numpy-memmap-memory-usage-want-to-iterate-once/61472122#61472122
+_data_cache = {}
+_data_pos = {}
+
+def _get_data_memmap(split):
+    if split not in _data_cache:
+        fname = 'train.bin' if split == 'train' else 'val.bin'
+        _data_cache[split] = np.memmap(os.path.join(data_dir, fname), dtype=np.uint16, mode='r')
+    return _data_cache[split]
+
+def _init_stream_pos(split, data_len):
+    stream_span = batch_size * block_size * ddp_world_size
+    usable = max(data_len - (stream_span + 1), 1)
     if split == 'train':
-        data = np.memmap(os.path.join(data_dir, 'train.bin'), dtype=np.uint16, mode='r')
+        base_offset = (seed_offset * batch_size * block_size) % usable
     else:
-        data = np.memmap(os.path.join(data_dir, 'val.bin'), dtype=np.uint16, mode='r')
-    ix = torch.randint(len(data) - block_size, (batch_size,))
-    x = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
-    y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
+        base_offset = 0
+    _data_pos[split] = base_offset
+
+def get_batch(split):
+    data = _get_data_memmap(split)
+    data_len = len(data)
+    stream_span = batch_size * block_size * ddp_world_size
+    needed = stream_span + 1
+    if data_len <= needed:
+        raise ValueError(f"dataset too small for token stream batching: len={data_len}, needed>{needed}")
+
+    if split not in _data_pos:
+        _init_stream_pos(split, data_len)
+
+    pos = _data_pos[split]
+    if pos + needed > data_len:
+        _init_stream_pos(split, data_len)
+        pos = _data_pos[split]
+
+    rank_offset = seed_offset * batch_size * block_size
+    local_pos = pos + rank_offset
+    buf = np.array(data[local_pos:local_pos + batch_size * block_size + 1], dtype=np.int64)
+    x = torch.from_numpy(buf[:-1].reshape(batch_size, block_size))
+    y = torch.from_numpy(buf[1:].reshape(batch_size, block_size))
+
+    _data_pos[split] = pos + stream_span
+
     if device_type == 'cuda':
-        # pin arrays x,y, which allows us to move them to GPU asynchronously (non_blocking=True)
         x, y = x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
     else:
         x, y = x.to(device), y.to(device)
